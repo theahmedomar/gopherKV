@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -13,63 +14,83 @@ import (
 	"github.com/gorilla/mux"
 )
 
-type nodeConfig struct {
-	SelfAddr   string
-	LeaderAddr string
-	Peers      []string
-}
-
 func main() {
 
-	snapshotPath := flag.String("path", getEnv("SNAPSHOT_PATH", "./"), "path to the directory containing the periodic snapshot")
-	addrFlag := flag.String("addr", getEnv("ADDR", "0.0.0.0:8080"), "this node's host:port")
-	leaderFlag := flag.String("leader", getEnv("LEADER", "0.0.0.0:8080"), "leader host:port")
-	flag.Parse()
-
-	cfg := nodeConfig{
-		SelfAddr:   *addrFlag,
-		LeaderAddr: *leaderFlag,
-	}
-	role := os.Getenv("ROLE")
-	serviceName := os.Getenv("SERVICE_NAME")
-
-	if role == "follower" {
-		peers, err := discoverPeers(serviceName)
+	hostname := getEnv("HOSTNAME", "")
+	if hostname == "" {
+		var err error
+		hostname, err = os.Hostname()
 		if err != nil {
-			log.Printf("Failed to discover peers: %v", err)
-		} else {
-			log.Printf("Discovered peers: %v", peers)
-			cfg.Peers = peers
+			log.Fatalf("Could not get hostname: %v", err)
 		}
 	}
+
+	snapshotPath := flag.String("path", getEnv("SNAPSHOT_PATH", "./"), "path to the directory containing the periodic snapshot")
+	advertiseAddr := getEnv("ADVERTISE_ADDR", hostname+":8080")
+
+	flag.Parse()
+
+	serviceName := os.Getenv("SERVICE_NAME")
 
 	if err := os.MkdirAll(*snapshotPath, 0755); err != nil {
 		log.Fatalf("Failed to create snapshot directory %s: %v", *snapshotPath, err)
 	}
-	savePath := *snapshotPath + "/snapshot.gob"
+
+	savePath := fmt.Sprintf("%s/snapshot-%s.gob", *snapshotPath, hostname)
+
 	store := &kvStore{
 		data: make(map[string]interface{}),
 	}
 
+	localIPs, err := getLocalIPs()
+	if err != nil {
+		log.Fatalf("Could not get local IP addresses: %v", err)
+	}
+
+	var peers map[string]string
+	var nodeID string
+	for {
+		peers, nodeID, err = discoverPeers(serviceName, localIPs)
+		if err == nil && len(peers) == 4 {
+			log.Printf("Successfully discovered self (%s) and all 4 peers.", nodeID)
+			break
+		}
+		log.Printf("Failed to discover all peers (found %d, need 4). Retrying in 5 seconds... Error: %v", len(peers), err)
+		time.Sleep(5 * time.Second)
+	}
 	loadSnapshot(store, savePath)
+	log.Printf("Discovered peers: %v", peers)
+	log.Printf("Discovered peers: %v", peers)
+
+	node := newNode(nodeID, advertiseAddr, peers, store)
+
+	go node.runHeartbeatSender()
+	go node.runElectionLoop()
 
 	router := mux.NewRouter()
 	router.HandleFunc("/put/{key}", func(w http.ResponseWriter, r *http.Request) {
-		if !isLeader(cfg) {
-			forwardToLeader(cfg, w, r)
+		if !node.isLeader() {
+			node.forwardToCurrentLeader(w, r)
 			return
 		}
-		putHandler(store, cfg)(w, r)
+		putHandler(node)(w, r)
 	}).Methods("PUT")
-	router.HandleFunc("/get/{key}", getHandler(store)).Methods("GET")
+	router.HandleFunc("/get/{key}", getHandler(node)).Methods("GET")
 	router.HandleFunc("/delete/{key}", func(w http.ResponseWriter, r *http.Request) {
-		if !isLeader(cfg) {
-			forwardToLeader(cfg, w, r)
+		if !node.isLeader() {
+			node.forwardToCurrentLeader(w, r)
 			return
 		}
-		deleteHandler(store, cfg)(w, r)
+		deleteHandler(node)(w, r)
 	}).Methods("DELETE")
-	router.HandleFunc("/replicate", replicateHandler(store)).Methods("POST")
+	router.HandleFunc("/heartbeat", node.heartbeatHandler).Methods("POST")
+	router.HandleFunc("/status", node.statusHandler).Methods("GET")
+	router.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("OK"))
+	}).Methods("GET")
+	router.HandleFunc("/vote", node.voteHandler).Methods("POST")
+	router.HandleFunc("/append-entries", node.appendEntriesHandler).Methods("POST")
 
 	ticker := time.NewTicker(1 * time.Minute)
 
@@ -77,7 +98,7 @@ func main() {
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 
 	srv := &http.Server{
-		Addr:         cfg.SelfAddr,
+		Addr:         node.SelfAddr,
 		Handler:      router,
 		ReadTimeout:  5 * time.Second,
 		WriteTimeout: 10 * time.Second,
@@ -104,7 +125,7 @@ func main() {
 		}
 	}()
 
-	log.Println("Server started on port", cfg.SelfAddr)
+	log.Println("Server started on port", node.SelfAddr)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("Server error: %v", err)
 	}

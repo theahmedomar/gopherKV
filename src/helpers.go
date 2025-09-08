@@ -1,48 +1,82 @@
 package main
 
 import (
-	"bytes"
 	"encoding/gob"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"strings"
 )
 
-type replicateOp struct {
-	Key   string
-	Value interface{}
-	Type  string
-}
-
-func isLeader(cfg nodeConfig) bool {
-	return cfg.LeaderAddr == cfg.SelfAddr
-}
-
-func discoverPeers(serviceName string) ([]string, error) {
-	var peers []string
-
-	ips, err := net.LookupHost(serviceName)
+func getLocalIPs() ([]string, error) {
+	var ips []string
+	addrs, err := net.InterfaceAddrs()
 	if err != nil {
 		return nil, err
 	}
+	for _, addr := range addrs {
+		if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
+			if ipnet.IP.To4() != nil {
+				ips = append(ips, ipnet.IP.String())
+			}
+		}
+	}
+	return ips, nil
+}
 
-	port := os.Getenv("PEER_PORT")
-	if port == "" {
-		port = "8080"
+func discoverPeers(serviceName string, localIPs []string) (map[string]string, string, error) {
+	peers := make(map[string]string)
+	var selfID string
+
+	ips, err := net.LookupHost(serviceName)
+	if err != nil {
+		return nil, "", err
+	}
+
+	port := getEnv("PEER_PORT", "8080")
+
+	localIPSet := make(map[string]struct{})
+	for _, ip := range localIPs {
+		localIPSet[ip] = struct{}{}
 	}
 
 	for _, ip := range ips {
-		peers = append(peers, fmt.Sprintf("%s:%s", ip, port))
+		names, err := net.LookupAddr(ip)
+		if err != nil {
+			log.Printf("Warning: could not perform reverse lookup for IP %s: %v", ip, err)
+			continue
+		}
+
+		var nodeID string
+		if len(names) > 0 {
+			fqdn := strings.TrimSuffix(names[0], ".")
+			nodeID = strings.Split(fqdn, ".")[0]
+		} else {
+			log.Printf("Warning: reverse lookup for IP %s returned no names", ip)
+			continue
+		}
+
+		// Check if the discovered IP belongs to this node.
+		if _, isLocal := localIPSet[ip]; isLocal {
+			selfID = nodeID
+			continue // Don't add self to the peers map.
+		}
+
+		addr := fmt.Sprintf("%s:%s", ip, port)
+		peers[nodeID] = addr
 	}
 
-	return peers, nil
+	if selfID == "" {
+		return nil, "", fmt.Errorf("could not determine self ID from discovered peers")
+	}
+
+	return peers, selfID, nil
 }
 
-func writeJSON(w http.ResponseWriter, status int, payload APIResponse) {
+func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(payload)
@@ -57,17 +91,23 @@ func getEnv(key, fallback string) string {
 
 func snapshot(store *kvStore, snapshotPath string) {
 	store.mu.RLock()
-	defer store.mu.RUnlock()
+	dataCopy := make(map[string]interface{}, len(store.data))
+	for k, v := range store.data {
+		dataCopy[k] = v
+	}
+	store.mu.RUnlock() //
+
 	file, err := os.Create(snapshotPath)
 	if err != nil {
-		log.Fatal(err)
+		log.Printf("Failed to create snapshot file: %v", err)
+		return
 	}
 	defer file.Close()
 
 	encoder := gob.NewEncoder(file)
-	err = encoder.Encode(store.data)
-	if err != nil {
-		log.Fatal(err)
+	if err := encoder.Encode(dataCopy); err != nil {
+		log.Printf("Failed to encode snapshot: %v", err)
+		return
 	}
 	log.Println("Snapshot saved successfully")
 }
@@ -87,55 +127,4 @@ func loadSnapshot(store *kvStore, snapshotPath string) {
 	if err := decoder.Decode(&store.data); err != nil {
 		log.Println(err)
 	}
-}
-
-func replicateToPeers(cfg nodeConfig, op replicateOp) error {
-	body, err := json.Marshal(op)
-	if err != nil {
-		return fmt.Errorf("failed to marshal operation: %w", err)
-	}
-
-	for _, peer := range cfg.Peers {
-		url := "http://" + peer + "/replicate"
-		resp, err := http.Post(url, "application/json", bytes.NewReader(body))
-		if err != nil {
-			return fmt.Errorf("failed to replicate to %s: %w", peer, err)
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			return fmt.Errorf("replication to %s failed with status: %d", peer, resp.StatusCode)
-		}
-		resp.Body.Close()
-	}
-	return nil
-}
-func forwardToLeader(cfg nodeConfig, w http.ResponseWriter, r *http.Request) {
-	url := "http://" + cfg.LeaderAddr + r.URL.RequestURI()
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, url, r.Body)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	for k, vv := range r.Header {
-		for _, v := range vv {
-			req.Header.Add(k, v)
-		}
-	}
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-
-	for k, vv := range resp.Header {
-		for _, v := range vv {
-			w.Header().Add(k, v)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
 }
