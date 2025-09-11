@@ -388,3 +388,33 @@ func (n *Node) sendAppendEntriesResponse(w http.ResponseWriter, response AppendE
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)
 }
+
+func createRouter(node *Node) *mux.Router {
+	router := mux.NewRouter()
+
+	// Middleware to check for leadership
+	leaderRequired := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if !node.isLeader() {
+				node.forwardToCurrentLeader(w, r)
+				return
+			}
+			next(w, r)
+		}
+	}
+
+	router.HandleFunc("/put/{key}", leaderRequired(putHandler(node))).Methods("PUT")
+	router.HandleFunc("/delete/{key}", leaderRequired(deleteHandler(node))).Methods("DELETE")
+
+	router.HandleFunc("/get/{key}", getHandler(node)).Methods("GET")
+	router.HandleFunc("/status", node.statusHandler).Methods("GET")
+	router.HandleFunc("/heartbeat", node.heartbeatHandler).Methods("POST")
+	router.HandleFunc("/vote", node.voteHandler).Methods("POST")
+	router.HandleFunc("/append-entries", node.appendEntriesHandler).Methods("POST")
+	router.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK"))
+	}).Methods("GET")
+
+	return router
+}

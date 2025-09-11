@@ -3,9 +3,7 @@ package main
 import (
 	"encoding/gob"
 	"encoding/json"
-	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"os"
 )
@@ -16,39 +14,6 @@ type persistentState struct {
 	Data        map[string]interface{} `json:"data"`
 }
 
-func getLocalIPs() ([]string, error) {
-	var ips []string
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil, err
-	}
-	for _, addr := range addrs {
-		if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
-			if ipnet.IP.To4() != nil {
-				ips = append(ips, ipnet.IP.String())
-			}
-		}
-	}
-	return ips, nil
-}
-
-func discoverNodes(serviceName string) (map[string]string, error) {
-	nodes := make(map[string]string)
-	ips, err := net.LookupHost(serviceName)
-	if err != nil {
-		return nil, fmt.Errorf("could not lookup host %s: %w", serviceName, err)
-	}
-
-	port := getEnv("PEER_PORT", "8080")
-
-	for _, ip := range ips {
-		nodeID := ip
-		addr := fmt.Sprintf("%s:%s", ip, port)
-		nodes[nodeID] = addr
-	}
-
-	return nodes, nil
-}
 func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

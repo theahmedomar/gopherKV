@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -14,45 +15,75 @@ import (
 	"github.com/gorilla/mux"
 )
 
-func main() {
+type Config struct {
+	SnapshotPath  string
+	AdvertiseAddr string
+	ServiceName   string
+	Hostname      string
+}
 
-	hostname := getEnv("HOSTNAME", "")
-	if hostname == "" {
-		var err error
-		hostname, err = os.Hostname()
-		if err != nil {
-			log.Fatalf("Could not get hostname: %v", err)
+// Main orchestrates the application startup and shutdown.
+func main() {
+	// 1. Initialize configuration
+	cfg, err := initConfig()
+	if err != nil {
+		log.Fatalf("Configuration error: %v", err)
+	}
+
+	// 2. Set up the distributed node
+	store := &kvStore{data: make(map[string]interface{})}
+	node, err := setupNode(cfg, store)
+	if err != nil {
+		log.Fatalf("Failed to set up node: %v", err)
+	}
+
+	// 3. Create the HTTP router
+	router := createRouter(node)
+
+	// 4. Run the server and handle graceful shutdown
+	if err := run(node, store, router, cfg); err != nil {
+		log.Fatalf("Server error: %v", err)
+	}
+
+	log.Println("Server exited gracefully")
+}
+
+func initConfig() (*Config, error) {
+	hostname, err := os.Hostname()
+	if err != nil {
+		hostname = getEnv("HOSTNAME", "")
+		if hostname == "" {
+			return nil, fmt.Errorf("could not get hostname: %v", err)
 		}
 	}
 
-	snapshotPath := flag.String("path", getEnv("SNAPSHOT_PATH", "./"), "path to the directory containing the periodic snapshot")
-	advertiseAddr := getEnv("ADVERTISE_ADDR", hostname+":8080")
+	cfg := &Config{
+		Hostname: hostname,
+	}
 
+	flag.StringVar(&cfg.SnapshotPath, "path", getEnv("SNAPSHOT_PATH", "./"), "path to the directory containing the periodic snapshot")
 	flag.Parse()
 
-	serviceName := os.Getenv("SERVICE_NAME")
-	if serviceName == "" {
-		log.Fatal("SERVICE_NAME environment variable not set")
+	cfg.AdvertiseAddr = getEnv("ADVERTISE_ADDR", fmt.Sprintf("%s:8080", hostname))
+	cfg.ServiceName = os.Getenv("SERVICE_NAME")
+	if cfg.ServiceName == "" {
+		return nil, errors.New("SERVICE_NAME environment variable not set")
 	}
 
-	if err := os.MkdirAll(*snapshotPath, 0755); err != nil {
-		log.Fatalf("Failed to create snapshot directory %s: %v", *snapshotPath, err)
+	return cfg, nil
+}
+
+// setupNode handles the discovery and initialization of the Raft node.
+func setupNode(cfg *Config, store *kvStore) (*Node, error) {
+	if err := os.MkdirAll(cfg.SnapshotPath, 0755); err != nil {
+		return nil, fmt.Errorf("failed to create snapshot directory %s: %v", cfg.SnapshotPath, err)
 	}
 
-	savePath := fmt.Sprintf("%s/snapshot-%s.gob", *snapshotPath, hostname)
-
-	store := &kvStore{
-		data: make(map[string]interface{}),
-	}
-
-	localIPs, err := getLocalIPs()
-	if err != nil {
-		log.Fatalf("Could not get local IP addresses: %v", err)
-	}
-
+	// Discover peer nodes
 	var allNodes map[string]string
+	var err error
 	for {
-		allNodes, err = discoverNodes(serviceName)
+		allNodes, err = discoverNodes(cfg.ServiceName)
 		if err == nil && len(allNodes) == 5 {
 			log.Printf("Successfully discovered all 5 nodes: %v", allNodes)
 			break
@@ -61,33 +92,22 @@ func main() {
 		time.Sleep(5 * time.Second)
 	}
 
-	localIPSet := make(map[string]struct{})
-	for _, ip := range localIPs {
-		localIPSet[ip] = struct{}{}
+	// Identify self and peers
+	localIPs, err := getLocalIPs()
+	if err != nil {
+		return nil, fmt.Errorf("could not get local IP addresses: %v", err)
 	}
 
-	var nodeID string
-	peers := make(map[string]string)
-	for _, localIP := range localIPs {
-		if _, exists := allNodes[localIP]; exists {
-			nodeID = localIP
-			for id, peerAddr := range allNodes {
-				if id != nodeID {
-					peers[id] = peerAddr
-				}
-			}
-			break
-		}
-	}
-
+	nodeID, peers := identifySelfAndPeers(localIPs, allNodes)
 	if nodeID == "" {
-		log.Fatalf("Fatal: Could not find self in discovered nodes. Local IPs: %v", localIPs)
+		return nil, fmt.Errorf("could not find self in discovered nodes. Local IPs: %v", localIPs)
 	}
-
-	node := newNode(nodeID, advertiseAddr, peers, store)
+	log.Printf("Identified self as: %s", nodeID)
 	log.Printf("Discovered peers: %v", peers)
 
-	log.Printf("Identified self as: %s", nodeID)
+	// Create and initialize the node
+	node := newNode(nodeID, cfg.AdvertiseAddr, peers, store)
+	savePath := fmt.Sprintf("%s/snapshot-%s.gob", cfg.SnapshotPath, cfg.Hostname)
 	loadSnapshot(store, node, savePath)
 
 	node.handleRecovery()
@@ -95,38 +115,22 @@ func main() {
 		log.Println("Waiting for cluster synchronization...")
 		node.waitForClusterSync()
 	}
+
+	return node, nil
+}
+
+func run(node *Node, store *kvStore, router *mux.Router, cfg *Config) error {
 	go node.runHeartbeatSender()
 	go node.runElectionLoop()
 
-	router := mux.NewRouter()
-	router.HandleFunc("/put/{key}", func(w http.ResponseWriter, r *http.Request) {
-		if !node.isLeader() {
-			node.forwardToCurrentLeader(w, r)
-			return
-		}
-		putHandler(node)(w, r)
-	}).Methods("PUT")
-	router.HandleFunc("/get/{key}", getHandler(node)).Methods("GET")
-	router.HandleFunc("/delete/{key}", func(w http.ResponseWriter, r *http.Request) {
-		if !node.isLeader() {
-			node.forwardToCurrentLeader(w, r)
-			return
-		}
-		deleteHandler(node)(w, r)
-	}).Methods("DELETE")
-	router.HandleFunc("/heartbeat", node.heartbeatHandler).Methods("POST")
-	router.HandleFunc("/status", node.statusHandler).Methods("GET")
-	router.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("OK"))
-	}).Methods("GET")
-	router.HandleFunc("/vote", node.voteHandler).Methods("POST")
-	router.HandleFunc("/append-entries", node.appendEntriesHandler).Methods("POST")
-
+	savePath := fmt.Sprintf("%s/snapshot-%s.gob", cfg.SnapshotPath, cfg.Hostname)
 	ticker := time.NewTicker(1 * time.Minute)
-
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		for range ticker.C {
+			snapshot(store, node, savePath)
+		}
+	}()
+	defer ticker.Stop()
 
 	srv := &http.Server{
 		Addr:         node.SelfAddr,
@@ -136,30 +140,29 @@ func main() {
 		IdleTimeout:  60 * time.Second,
 	}
 
-	go func() {
-		for range ticker.C {
-			snapshot(store, node, savePath)
-		}
-	}()
+	// Channel to listen for OS signals
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 
+	// Goroutine for graceful shutdown
+	serverErrors := make(chan error, 1)
 	go func() {
 		<-quit
 		log.Println("Shutting down... saving final snapshot")
 		snapshot(store, node, savePath)
-		ticker.Stop()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
 		if err := srv.Shutdown(ctx); err != nil {
-			log.Fatalf("Server forced to shutdown: %v", err)
+			log.Printf("Server forced to shutdown: %v", err)
 		}
 	}()
 
-	log.Println("Server started on port", node.SelfAddr)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("Server error: %v", err)
+	log.Println("Server started on", node.SelfAddr)
+	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+		return err
 	}
 
-	log.Println("Server exited")
+	return <-serverErrors
 }
