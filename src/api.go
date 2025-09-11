@@ -22,10 +22,6 @@ type APIResponse struct {
 	Data    interface{} `json:"data,omitempty"`
 }
 
-type ValueRequest struct {
-	Value interface{} `json:"value"`
-}
-
 type NodeStatus struct {
 	ID            string    `json:"id"`
 	State         string    `json:"state"`

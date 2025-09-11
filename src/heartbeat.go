@@ -38,7 +38,6 @@ func (n *Node) sendHeartbeats() {
 		LeaderCommit: leaderCommit,
 	}
 
-	// Send to each peer using their address
 	for peerID, peerAddr := range peers {
 		go func(nodeID, addr string) {
 			err := n.sendHeartbeatToPeer(addr, heartbeat)
