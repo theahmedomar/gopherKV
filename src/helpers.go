@@ -8,8 +8,13 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strings"
 )
+
+type persistentState struct {
+	CurrentTerm int64                  `json:"current_term"`
+	VotedFor    string                 `json:"voted_for"`
+	Data        map[string]interface{} `json:"data"`
+}
 
 func getLocalIPs() ([]string, error) {
 	var ips []string
@@ -27,55 +32,23 @@ func getLocalIPs() ([]string, error) {
 	return ips, nil
 }
 
-func discoverPeers(serviceName string, localIPs []string) (map[string]string, string, error) {
-	peers := make(map[string]string)
-	var selfID string
-
+func discoverNodes(serviceName string) (map[string]string, error) {
+	nodes := make(map[string]string)
 	ips, err := net.LookupHost(serviceName)
 	if err != nil {
-		return nil, "", err
+		return nil, fmt.Errorf("could not lookup host %s: %w", serviceName, err)
 	}
 
 	port := getEnv("PEER_PORT", "8080")
 
-	localIPSet := make(map[string]struct{})
-	for _, ip := range localIPs {
-		localIPSet[ip] = struct{}{}
-	}
-
 	for _, ip := range ips {
-		names, err := net.LookupAddr(ip)
-		if err != nil {
-			log.Printf("Warning: could not perform reverse lookup for IP %s: %v", ip, err)
-			continue
-		}
-
-		var nodeID string
-		if len(names) > 0 {
-			fqdn := strings.TrimSuffix(names[0], ".")
-			nodeID = strings.Split(fqdn, ".")[0]
-		} else {
-			log.Printf("Warning: reverse lookup for IP %s returned no names", ip)
-			continue
-		}
-
-		// Check if the discovered IP belongs to this node.
-		if _, isLocal := localIPSet[ip]; isLocal {
-			selfID = nodeID
-			continue // Don't add self to the peers map.
-		}
-
+		nodeID := ip
 		addr := fmt.Sprintf("%s:%s", ip, port)
-		peers[nodeID] = addr
+		nodes[nodeID] = addr
 	}
 
-	if selfID == "" {
-		return nil, "", fmt.Errorf("could not determine self ID from discovered peers")
-	}
-
-	return peers, selfID, nil
+	return nodes, nil
 }
-
 func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -89,13 +62,22 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
-func snapshot(store *kvStore, snapshotPath string) {
+func snapshot(store *kvStore, node *Node, snapshotPath string) {
 	store.mu.RLock()
-	dataCopy := make(map[string]interface{}, len(store.data))
-	for k, v := range store.data {
-		dataCopy[k] = v
+	node.mu.RLock()
+
+	state := persistentState{
+		CurrentTerm: node.election.currentTerm,
+		VotedFor:    node.election.votedFor,
+		Data:        make(map[string]interface{}, len(store.data)),
 	}
-	store.mu.RUnlock() //
+
+	for k, v := range store.data {
+		state.Data[k] = v
+	}
+
+	store.mu.RUnlock()
+	node.mu.RUnlock()
 
 	file, err := os.Create(snapshotPath)
 	if err != nil {
@@ -105,26 +87,35 @@ func snapshot(store *kvStore, snapshotPath string) {
 	defer file.Close()
 
 	encoder := gob.NewEncoder(file)
-	if err := encoder.Encode(dataCopy); err != nil {
+	if err := encoder.Encode(state); err != nil {
 		log.Printf("Failed to encode snapshot: %v", err)
 		return
 	}
-	log.Println("Snapshot saved successfully")
 }
 
-func loadSnapshot(store *kvStore, snapshotPath string) {
+func loadSnapshot(store *kvStore, node *Node, snapshotPath string) {
 	store.mu.Lock()
+	node.mu.Lock()
 	defer store.mu.Unlock()
+	defer node.mu.Unlock()
+
 	file, err := os.Open(snapshotPath)
 	if os.IsNotExist(err) {
 		log.Println("No snapshot found, starting fresh")
 		return
 	}
-
-	decoder := gob.NewDecoder(file)
 	defer file.Close()
 
-	if err := decoder.Decode(&store.data); err != nil {
-		log.Println(err)
+	var state persistentState
+	decoder := gob.NewDecoder(file)
+	if err := decoder.Decode(&state); err != nil {
+		log.Printf("Failed to decode snapshot: %v", err)
+		return
 	}
+
+	store.data = state.Data
+	node.election.currentTerm = state.CurrentTerm
+	node.election.votedFor = state.VotedFor
+
+	log.Printf("Restored state: term=%d, votedFor=%s", node.election.currentTerm, node.election.votedFor)
 }

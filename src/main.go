@@ -31,6 +31,9 @@ func main() {
 	flag.Parse()
 
 	serviceName := os.Getenv("SERVICE_NAME")
+	if serviceName == "" {
+		log.Fatal("SERVICE_NAME environment variable not set")
+	}
 
 	if err := os.MkdirAll(*snapshotPath, 0755); err != nil {
 		log.Fatalf("Failed to create snapshot directory %s: %v", *snapshotPath, err)
@@ -47,23 +50,51 @@ func main() {
 		log.Fatalf("Could not get local IP addresses: %v", err)
 	}
 
-	var peers map[string]string
-	var nodeID string
+	var allNodes map[string]string
 	for {
-		peers, nodeID, err = discoverPeers(serviceName, localIPs)
-		if err == nil && len(peers) == 4 {
-			log.Printf("Successfully discovered self (%s) and all 4 peers.", nodeID)
+		allNodes, err = discoverNodes(serviceName)
+		if err == nil && len(allNodes) == 5 {
+			log.Printf("Successfully discovered all 5 nodes: %v", allNodes)
 			break
 		}
-		log.Printf("Failed to discover all peers (found %d, need 4). Retrying in 5 seconds... Error: %v", len(peers), err)
+		log.Printf("Failed to discover all nodes (found %d, need 5). Retrying... Error: %v", len(allNodes), err)
 		time.Sleep(5 * time.Second)
 	}
-	loadSnapshot(store, savePath)
-	log.Printf("Discovered peers: %v", peers)
-	log.Printf("Discovered peers: %v", peers)
+
+	localIPSet := make(map[string]struct{})
+	for _, ip := range localIPs {
+		localIPSet[ip] = struct{}{}
+	}
+
+	var nodeID string
+	peers := make(map[string]string)
+	for _, localIP := range localIPs {
+		if _, exists := allNodes[localIP]; exists {
+			nodeID = localIP
+			for id, peerAddr := range allNodes {
+				if id != nodeID {
+					peers[id] = peerAddr
+				}
+			}
+			break
+		}
+	}
+
+	if nodeID == "" {
+		log.Fatalf("Fatal: Could not find self in discovered nodes. Local IPs: %v", localIPs)
+	}
 
 	node := newNode(nodeID, advertiseAddr, peers, store)
+	log.Printf("Discovered peers: %v", peers)
 
+	log.Printf("Identified self as: %s", nodeID)
+	loadSnapshot(store, node, savePath)
+
+	node.handleRecovery()
+	if len(peers) > 0 {
+		log.Println("Waiting for cluster synchronization...")
+		node.waitForClusterSync()
+	}
 	go node.runHeartbeatSender()
 	go node.runElectionLoop()
 
@@ -107,14 +138,14 @@ func main() {
 
 	go func() {
 		for range ticker.C {
-			snapshot(store, savePath)
+			snapshot(store, node, savePath)
 		}
 	}()
 
 	go func() {
 		<-quit
 		log.Println("Shutting down... saving final snapshot")
-		snapshot(store, savePath)
+		snapshot(store, node, savePath)
 		ticker.Stop()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -204,7 +204,7 @@ def get_container_name_for_node(node_url):
     """Map node URL to docker container name."""
     port = int(node_url.split(':')[-1])
     container_index = port - 8080 + 1
-    return f"kvstore-kvstore-{container_index}"
+    return f"gopherkv-kvstore-{container_index}"
 
 def test_leader_failover():
     """Test leader election after leader failure."""
