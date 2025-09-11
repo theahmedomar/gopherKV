@@ -14,18 +14,25 @@ services:
   kvstore:
     build: .
     restart: always
-    hostname: 'kvstore-{{.Task.Slot}}'
     volumes:
       - snapshots:/data
     environment:
       - SNAPSHOT_PATH=/data
       - ADDR=0.0.0.0:8080
-      - SERVICE_NAME=kvstore 
+      - SERVICE_NAME=kvstore
       - PEER_PORT=8080
     networks:
       - kvstore-network
     deploy:
       replicas: 5
+    ports:
+      - "8080-8084:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
 
 networks:
   kvstore-network:
