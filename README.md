@@ -33,7 +33,7 @@ The system is designed to run as a multi-node cluster (typically 5 nodes for a p
   * Docker
   * Docker Compose
 
-## Getting Started 🚀
+## Getting Started 
 
 You can run the cluster in two ways: with a load-balancing proxy (recommended for a production-like setup) or with each node's port exposed directly (useful for testing).
 
