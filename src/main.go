@@ -73,13 +73,11 @@ func initConfig() (*Config, error) {
 	return cfg, nil
 }
 
-// setupNode handles the discovery and initialization of the Raft node.
 func setupNode(cfg *Config, store *kvStore) (*Node, error) {
 	if err := os.MkdirAll(cfg.SnapshotPath, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create snapshot directory %s: %v", cfg.SnapshotPath, err)
 	}
 
-	// Discover peer nodes
 	var allNodes map[string]string
 	var err error
 	for {
@@ -92,7 +90,6 @@ func setupNode(cfg *Config, store *kvStore) (*Node, error) {
 		time.Sleep(5 * time.Second)
 	}
 
-	// Identify self and peers
 	localIPs, err := getLocalIPs()
 	if err != nil {
 		return nil, fmt.Errorf("could not get local IP addresses: %v", err)
@@ -105,17 +102,11 @@ func setupNode(cfg *Config, store *kvStore) (*Node, error) {
 	log.Printf("Identified self as: %s", nodeID)
 	log.Printf("Discovered peers: %v", peers)
 
-	// Create and initialize the node
 	node := newNode(nodeID, cfg.AdvertiseAddr, peers, store)
 	savePath := fmt.Sprintf("%s/snapshot-%s.gob", cfg.SnapshotPath, cfg.Hostname)
 	loadSnapshot(store, node, savePath)
 
 	node.handleRecovery()
-	if len(peers) > 0 {
-		log.Println("Waiting for cluster synchronization...")
-		node.waitForClusterSync()
-	}
-
 	return node, nil
 }
 
@@ -159,7 +150,7 @@ func run(node *Node, store *kvStore, router *mux.Router, cfg *Config) error {
 		}
 	}()
 
-	log.Println("Server started on", node.SelfAddr)
+	log.Println("Server started on", node.ID)
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 		return err
 	}

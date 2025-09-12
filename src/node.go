@@ -188,33 +188,3 @@ func (n *Node) becomeLeader() {
 		n.matchIndex[peerID] = 0
 	}
 }
-
-func (n *Node) waitForClusterSync() bool {
-	timeout := time.NewTimer(30 * time.Second)
-	defer timeout.Stop()
-
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-timeout.C:
-			log.Printf("Cluster sync timeout - proceeding anyway")
-			return false
-		case <-ticker.C:
-			heartbeat := HeartbeatMessage{
-				Term:         n.election.currentTerm,
-				LeaderID:     n.election.leaderID,
-				LeaderCommit: n.commitIndex,
-			}
-			for peerID, peerAddr := range n.Peers {
-				err := n.sendHeartbeatToPeer(peerAddr, heartbeat)
-				if err == nil {
-					log.Printf("Successfully contacted peer %s, cluster seems healthy", peerID)
-					return true
-				}
-			}
-			log.Printf("No peers responding, retrying...")
-		}
-	}
-}
