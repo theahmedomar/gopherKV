@@ -1,3 +1,4 @@
+import os
 import requests
 import time
 import json
@@ -204,7 +205,8 @@ def get_container_name_for_node(node_url):
     """Map node URL to docker container name."""
     port = int(node_url.split(':')[-1])
     container_index = port - 8080 + 1
-    return f"gopherkv-kvstore-{container_index}"
+    project = os.environ.get("COMPOSE_PROJECT_NAME", "gopherkv")
+    return f"{project}-node-{container_index}-1"
 
 def test_leader_failover():
     """Test leader election after leader failure."""

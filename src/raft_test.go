@@ -81,3 +81,30 @@ func TestCommitIsBoundedByVerifiedEntries(t *testing.T) {
 		t.Fatalf("applied unverified entry: x=%v", got)
 	}
 }
+
+func TestInvalidRaftMessagesChangeNothing(t *testing.T) {
+	appends := map[string]AppendEntriesRequest{
+		"unknown leader":       {Term: 9, LeaderID: "x"},
+		"negative prev index":  {Term: 9, LeaderID: "b", PrevLogIndex: -1},
+		"zero entry index":     {Term: 9, LeaderID: "b", Entries: []LogEntry{put(0, 9, "x", "bad")}},
+		"gap in entries":       {Term: 9, LeaderID: "b", Entries: []LogEntry{put(1, 1, "x", "good"), put(3, 9, "x", "bad")}},
+		"overwrites committed": {Term: 1, LeaderID: "b", Entries: []LogEntry{put(1, 9, "x", "bad")}},
+	}
+	for name, req := range appends {
+		t.Run(name, func(t *testing.T) {
+			n := testNode(t)
+			post(t, n, "/append-entries", AppendEntriesRequest{Term: 1, LeaderID: "b", Entries: []LogEntry{put(1, 1, "x", "good")}, LeaderCommit: 1}, nil)
+			post(t, n, "/append-entries", req, nil)
+			if n.election.currentTerm != 1 || len(n.log) != 1 || n.log[0].Value != "good" {
+				t.Fatalf("state changed: term=%d log=%v", n.election.currentTerm, n.log)
+			}
+		})
+	}
+	t.Run("unknown candidate", func(t *testing.T) {
+		n := testNode(t)
+		post(t, n, "/vote", VoteRequest{Term: 9, CandidateID: "x"}, nil)
+		if n.election.currentTerm != 0 || n.election.votedFor != "" {
+			t.Fatal("state changed")
+		}
+	})
+}

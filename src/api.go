@@ -98,6 +98,10 @@ func (n *Node) voteHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid vote request format", http.StatusBadRequest)
 		return
 	}
+	if _, ok := n.Peers[request.CandidateID]; !ok {
+		http.Error(w, "Unknown candidate", http.StatusBadRequest)
+		return
+	}
 
 	n.mu.Lock()
 
@@ -248,7 +252,26 @@ func (n *Node) appendEntriesHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid append entries format", http.StatusBadRequest)
 		return
 	}
+	if err := n.validate(request); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	n.sendAppendEntriesResponse(w, n.handleAppendEntries(request))
+}
+
+func (n *Node) validate(request AppendEntriesRequest) error {
+	if _, ok := n.Peers[request.LeaderID]; !ok {
+		return fmt.Errorf("unknown leader %q", request.LeaderID)
+	}
+	if request.PrevLogIndex < 0 {
+		return fmt.Errorf("negative prev_log_index")
+	}
+	for i, entry := range request.Entries {
+		if entry.Index != request.PrevLogIndex+int64(i)+1 {
+			return fmt.Errorf("entry %d out of sequence", entry.Index)
+		}
+	}
+	return nil
 }
 
 func (n *Node) handleAppendEntries(request AppendEntriesRequest) (response AppendEntriesResponse) {
@@ -276,6 +299,12 @@ func (n *Node) handleAppendEntries(request AppendEntriesRequest) (response Appen
 		return response
 	}
 
+	for _, entry := range request.Entries {
+		if entry.Index <= n.commitIndex && n.log[entry.Index-1].Term != entry.Term {
+			log.Printf("Node %s: Refusing to overwrite committed entry %d", n.ID, entry.Index)
+			return response
+		}
+	}
 	n.mergeEntries(request.Entries)
 
 	// Only entries this request vouches for may commit.

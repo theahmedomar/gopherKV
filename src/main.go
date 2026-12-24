@@ -2,15 +2,14 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -18,15 +17,14 @@ import (
 )
 
 type Config struct {
-	SnapshotPath  string
-	AdvertiseAddr string
-	ServiceName   string
-	Hostname      string
-	ClusterSize   int
+	SnapshotPath string
+	NodeID       string
+	SelfAddr     string
+	Peers        map[string]string
 }
 
 func (c *Config) stateFile(format string) string {
-	return filepath.Join(c.SnapshotPath, fmt.Sprintf(format, c.Hostname))
+	return filepath.Join(c.SnapshotPath, fmt.Sprintf(format, c.NodeID))
 }
 
 func main() {
@@ -51,41 +49,13 @@ func main() {
 }
 
 func initConfig() (*Config, error) {
-	hostname, err := os.Hostname()
-	if err != nil {
-		hostname = getEnv("HOSTNAME", "")
-		if hostname == "" {
-			return nil, fmt.Errorf("could not get hostname: %v", err)
-		}
-	}
-
-	cfg := &Config{
-		Hostname: hostname,
-	}
-
-	flag.StringVar(&cfg.SnapshotPath, "path", getEnv("SNAPSHOT_PATH", "./"), "path to the directory containing the periodic snapshot")
+	cfg := &Config{NodeID: os.Getenv("NODE_ID")}
+	flag.StringVar(&cfg.SnapshotPath, "path", getEnv("SNAPSHOT_PATH", "./"), "path to the directory containing the log and snapshots")
 	flag.Parse()
 
-	cfg.AdvertiseAddr = getEnv("ADVERTISE_ADDR", fmt.Sprintf("%s:8080", hostname))
-	cfg.ServiceName = os.Getenv("SERVICE_NAME")
-	if cfg.ServiceName == "" {
-		return nil, errors.New("SERVICE_NAME environment variable not set")
-	}
-
-	cfg.ClusterSize, err = parseClusterSize(getEnv("CLUSTER_SIZE", "5"))
-	if err != nil {
-		return nil, err
-	}
-
-	return cfg, nil
-}
-
-func parseClusterSize(value string) (int, error) {
-	size, err := strconv.Atoi(value)
-	if err != nil || size < 3 {
-		return 0, fmt.Errorf("CLUSTER_SIZE must be an integer of at least 3, got %q", value)
-	}
-	return size, nil
+	var err error
+	cfg.SelfAddr, cfg.Peers, err = parseMembers(cfg.NodeID, os.Getenv("PEERS"))
+	return cfg, err
 }
 
 func setupNode(cfg *Config, store *kvStore) (*Node, error) {
@@ -93,31 +63,7 @@ func setupNode(cfg *Config, store *kvStore) (*Node, error) {
 		return nil, fmt.Errorf("failed to create snapshot directory %s: %v", cfg.SnapshotPath, err)
 	}
 
-	var allNodes map[string]string
-	var err error
-	for {
-		allNodes, err = discoverNodes(cfg.ServiceName)
-		if err == nil && len(allNodes) == cfg.ClusterSize {
-			log.Printf("Successfully discovered all %d nodes: %v", cfg.ClusterSize, allNodes)
-			break
-		}
-		log.Printf("Failed to discover all nodes (found %d, need %d). Retrying... Error: %v", len(allNodes), cfg.ClusterSize, err)
-		time.Sleep(5 * time.Second)
-	}
-
-	localIPs, err := getLocalIPs()
-	if err != nil {
-		return nil, fmt.Errorf("could not get local IP addresses: %v", err)
-	}
-
-	nodeID, peers := identifySelfAndPeers(localIPs, allNodes)
-	if nodeID == "" {
-		return nil, fmt.Errorf("could not find self in discovered nodes. Local IPs: %v", localIPs)
-	}
-	log.Printf("Identified self as: %s", nodeID)
-	log.Printf("Discovered peers: %v", peers)
-
-	node := newNode(nodeID, cfg.AdvertiseAddr, peers, store)
+	node := newNode(cfg.NodeID, cfg.SelfAddr, cfg.Peers, store)
 	if err := node.restore(cfg.stateFile("raft-%s.wal"), cfg.stateFile("snapshot-%s.json")); err != nil {
 		return nil, fmt.Errorf("could not restore state: %w", err)
 	}
@@ -143,8 +89,12 @@ func run(node *Node, router *mux.Router, cfg *Config) error {
 	}()
 	defer ticker.Stop()
 
+	_, port, err := net.SplitHostPort(node.SelfAddr)
+	if err != nil {
+		return err
+	}
 	srv := &http.Server{
-		Addr:         node.SelfAddr,
+		Addr:         ":" + port,
 		Handler:      router,
 		ReadTimeout:  5 * time.Second,
 		WriteTimeout: 10 * time.Second,

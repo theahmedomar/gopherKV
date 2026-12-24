@@ -10,12 +10,12 @@ This project is a fault-tolerant, distributed key-value store built in Go. It us
   * **Distributed Key-Value Store**: Supports basic `PUT`, `GET`, and `DELETE` operations.
   * **Raft Consensus**: Implements the Raft algorithm for leader election, log replication, and fault tolerance.
   * **High Availability**: The cluster can tolerate the failure of up to `(N-1)/2` nodes in an N-node cluster.
-  * **Automatic Peer Discovery**: Nodes automatically discover each other using DNS service discovery within a Docker network.
+  * **Static Membership**: Every node is given the same member list, so a majority always means a majority of the configured cluster. Any majority can start and serve while the rest are down.
   * **HTTP API**: Simple and clean HTTP-based API for interacting with the store.
   * **Request Forwarding**: Follower nodes automatically forward write requests (`PUT`, `DELETE`) to the cluster leader.
   * **Durable Log**: Each node appends its term, vote and log entries to a file and fsyncs it before voting or acknowledging, so an acknowledged write survives a crash.
   * **Snapshots**: The key-value state is saved every minute and on shutdown, so a restarted node doesn't replay its whole log.
-  * **Configurable Size**: Set `CLUSTER_SIZE` (default 5, minimum 3).
+  * **Configurable Size**: The cluster is as large as the `PEERS` list (5 by default, minimum 3).
 
 ## Architecture
 
@@ -40,7 +40,7 @@ You can run the cluster in two ways: with a load-balancing proxy (recommended fo
 
 ### Option 1: Run with NGINX Proxy (Production-like)
 
-This setup starts the `kvstore` nodes and an NGINX proxy that exposes a single entry point on port 80.
+This setup starts the nodes and an NGINX proxy that exposes a single entry point on port 80.
 
 1.  **Build and start the services:**
 
@@ -48,7 +48,7 @@ This setup starts the `kvstore` nodes and an NGINX proxy that exposes a single e
     docker compose up --build
 
     # or with a different number of nodes
-    CLUSTER_SIZE=3 docker compose up --build
+    PEERS=node-1:8080,node-2:8080,node-3:8080 docker compose up --build proxy node-1 node-2 node-3
     ```
 
 2.  **Interact with the cluster via the proxy on port 80:**
@@ -61,14 +61,18 @@ This setup starts the `kvstore` nodes and an NGINX proxy that exposes a single e
     curl http://localhost/get/mykey
     ```
 
+Each node keeps its state in its own volume, so `docker compose down` followed by `up` keeps the data. `docker compose down -v` deletes it.
+
+For more than 5 nodes, add services and volumes to `docker-compose.yml` and list them in `PEERS`. Use the same list on every node, and don't change it for a cluster that already has data.
+
 ### Option 2: Run in Test Mode (Direct Port Access)
 
-This setup starts 5 `kvstore` nodes and maps their ports directly to the host (`8080` through `8084`). This is useful for inspecting the status of individual nodes.
+This setup starts 5 nodes and maps their ports directly to the host (`8080` through `8084`). This is useful for inspecting the status of individual nodes.
 
 1.  **Build and start the services:**
 
     ```sh
-    docker-compose -f docker-compose.test.yml up --build 
+    docker compose -f docker-compose.test.yml up --build
     ```
 
 2.  **Interact with any node directly:**
@@ -105,5 +109,5 @@ The cluster tests run 3, 5 and 7 nodes in one process, crash the leader repeated
 
   * **No log compaction.** Snapshots don't trim the log, so it grows with every write.
   * **Reads can be stale.** Any node answers a `GET` from its own state.
-  * **Fixed membership.** Nodes can't join or leave a running cluster, and a starting node waits until all `CLUSTER_SIZE` nodes are up.
-  * **State follows the container.** Files are named after the container hostname. Restarting a container keeps its state; recreating it (`docker compose down` then `up`) starts empty.
+  * **Fixed membership.** Nodes can't join or leave a running cluster.
+  * **No authentication.** The proxy blocks the Raft endpoints, but anything on the node network can call them. Keep that network private.

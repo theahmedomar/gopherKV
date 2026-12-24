@@ -1,3 +1,20 @@
+x-node: &node
+  build: .
+  restart: always
+  networks:
+    kvstore-network:
+      aliases: [kvstore]
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+    interval: 10s
+    timeout: 5s
+    retries: 5
+    start_period: 30s
+
+x-env: &env
+  SNAPSHOT_PATH: /data
+  PEERS: ${PEERS:-node-1:8080,node-2:8080,node-3:8080,node-4:8080,node-5:8080}
+
 services:
   proxy:
     image: nginx:1.21-alpine
@@ -8,34 +25,39 @@ services:
       - "80:80"
     networks:
       - kvstore-network
-    depends_on:
-      - kvstore
 
-  kvstore:
-    build: .
-    restart: always
-    volumes:
-      - snapshots:/data
-    environment:
-      - SNAPSHOT_PATH=/data
-      - ADDR=0.0.0.0:8080
-      - SERVICE_NAME=kvstore
-      - PEER_PORT=8080
-      - CLUSTER_SIZE=${CLUSTER_SIZE:-5}
-    networks:
-      - kvstore-network
-    deploy:
-      replicas: ${CLUSTER_SIZE:-5}
-    healthcheck:
-      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 30s
-      
+  node-1:
+    <<: *node
+    environment: { <<: *env, NODE_ID: node-1 }
+    volumes: ["node-1-data:/data"]
+
+  node-2:
+    <<: *node
+    environment: { <<: *env, NODE_ID: node-2 }
+    volumes: ["node-2-data:/data"]
+
+  node-3:
+    <<: *node
+    environment: { <<: *env, NODE_ID: node-3 }
+    volumes: ["node-3-data:/data"]
+
+  node-4:
+    <<: *node
+    environment: { <<: *env, NODE_ID: node-4 }
+    volumes: ["node-4-data:/data"]
+
+  node-5:
+    <<: *node
+    environment: { <<: *env, NODE_ID: node-5 }
+    volumes: ["node-5-data:/data"]
+
 networks:
   kvstore-network:
     driver: bridge
 
 volumes:
-  snapshots:
+  node-1-data:
+  node-2-data:
+  node-3-data:
+  node-4-data:
+  node-5-data:

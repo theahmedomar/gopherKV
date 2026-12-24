@@ -60,11 +60,3 @@ func TestWALRejectsCorruptionBeforeTheTail(t *testing.T) {
 		t.Fatal("opened a corrupt log")
 	}
 }
-
-func TestParseClusterSize(t *testing.T) {
-	for value, ok := range map[string]bool{"3": true, "5": true, "7": true, "2": false, "0": false, "x": false} {
-		if _, err := parseClusterSize(value); (err == nil) != ok {
-			t.Errorf("CLUSTER_SIZE=%s: err=%v", value, err)
-		}
-	}
-}
