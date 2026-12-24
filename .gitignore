@@ -1,3 +1,4 @@
 *.gob
 raft-*.wal
 snapshot-*.json
+!src/testdata/*

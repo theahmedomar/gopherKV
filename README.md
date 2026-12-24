@@ -28,6 +28,12 @@ The system is designed to run as a multi-node cluster (5 nodes by default).
 3.  **Log Replication**: The leader ensures that all follower nodes have a consistent and up-to-date log of operations. An operation is only committed and applied to the key-value store after a majority of nodes have acknowledged it.
 4.  **Fault Tolerance**: If the leader node fails, the remaining nodes will detect its absence and automatically begin a new election to choose a new leader, ensuring the service remains available.
 
+## Code Layout
+
+  * `raft`: the consensus rules as a plain state machine, with no networking, files, goroutines or clock.
+  * `sim`: a simulated cluster built on `raft`.
+  * `src`: the server, which adds HTTP, the log file, snapshots and the key-value store.
+
 ## Prerequisites
 
   * Go (version 1.24 or later)
@@ -104,6 +110,8 @@ go test -race ./...
 ```
 
 The cluster tests run 3, 5 and 7 nodes in one process, crash the leader repeatedly, and restart every node from disk.
+
+`sim` also runs the Raft code on a simulated network and clock: 2,000 random sequences of crashes, partitions, lost, duplicated and delayed messages, checking after every action that Raft's safety rules hold. A failure prints its seed, which replays the same run. `go test -short` runs 200.
 
 ## Limitations
 

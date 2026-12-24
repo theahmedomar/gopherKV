@@ -1,0 +1,12 @@
+{"type":"vote","term":1}
+{"type":"entry","entry":{"index":1,"term":1,"operation":"NOOP","key":"","value":null,"timestamp":"2026-12-24T12:00:00Z"}}
+{"type":"entry","entry":{"index":2,"term":1,"operation":"PUT","key":"city","value":"Cairo","timestamp":"2026-12-24T12:00:00Z"}}
+{"type":"entry","entry":{"index":3,"term":1,"operation":"PUT","key":"user","value":{"n":1.5},"timestamp":"2026-12-24T12:00:00Z"}}
+{"type":"entry","entry":{"index":4,"term":1,"operation":"DELETE","key":"city","value":null,"timestamp":"2026-12-24T12:00:00Z"}}
+{"type":"entry","entry":{"index":5,"term":1,"operation":"PUT","key":"lost","value":"x","timestamp":"2026-12-24T12:00:00Z"}}
+{"type":"entry","entry":{"index":6,"term":1,"operation":"PUT","key":"lost","value":"y","timestamp":"2026-12-24T12:00:00Z"}}
+{"type":"vote","term":2}
+{"type":"truncate","index":5}
+{"type":"entry","entry":{"index":5,"term":2,"operation":"NOOP","key":"","value":null,"timestamp":"2026-12-24T12:00:00Z"}}
+{"type":"entry","entry":{"index":6,"term":2,"operation":"PUT","key":"city","value":"Giza","timestamp":"2026-12-24T12:00:00Z"}}
+{"type":"vote","term":2,"vote":"c"}

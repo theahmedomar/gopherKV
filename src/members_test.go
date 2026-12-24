@@ -3,6 +3,8 @@ package main
 import (
 	"maps"
 	"testing"
+
+	"gopherKV/raft"
 )
 
 func TestParseMembers(t *testing.T) {
@@ -46,12 +48,13 @@ func TestSetupRestoresByNodeIDWithPeersDown(t *testing.T) {
 	}
 
 	n := start()
-	n.election.currentTerm = 4
-	n.appendLocal(opPut, "k", "v")
-	n.persist(n.voteRecord())
+	entry := put(1, 4, "k", "v")
+	if err := n.wal.Save(term(4), raft.Record{Type: raft.RecordEntry, Entry: &entry}); err != nil {
+		t.Fatal(err)
+	}
 
 	n = start()
-	if n.election.currentTerm != 4 || len(n.log) != 1 || n.log[0].Key != "k" {
-		t.Fatalf("state lost: term=%d log=%v", n.election.currentTerm, n.log)
+	if log := n.raft.Log(); n.status().Term != 4 || len(log) != 1 || log[0].Key != "k" {
+		t.Fatalf("state lost: term=%d log=%v", n.status().Term, log)
 	}
 }

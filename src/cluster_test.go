@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"gopherKV/raft"
 )
 
 func TestMain(m *testing.M) {
@@ -66,11 +68,9 @@ func (c *cluster) start(i int, l net.Listener) {
 	if err := n.restore(filepath.Join(c.dirs[i], "raft.wal"), filepath.Join(c.dirs[i], "snapshot.json")); err != nil {
 		c.t.Fatal(err)
 	}
-	n.handleRecovery()
 	c.nodes[i], c.srvs[i] = n, &http.Server{Handler: createRouter(n)}
 	go c.srvs[i].Serve(l)
-	go n.runHeartbeatSender()
-	go n.runElectionLoop()
+	go n.runTicker()
 }
 
 // crash keeps only what was on disk at this instant; anything the old node
@@ -199,14 +199,10 @@ func TestLeaderStaysStableWithDeadPeer(t *testing.T) {
 	c.put("k", "v")
 	leader = c.leader()
 	n := c.nodes[leader]
-	n.mu.RLock()
-	term := n.election.currentTerm
-	n.mu.RUnlock()
+	term := n.status().Term
 	time.Sleep(3 * time.Second)
-	n.mu.RLock()
-	defer n.mu.RUnlock()
-	if n.election.state != Leader || n.election.currentTerm != term {
-		t.Fatalf("leadership churned: term %d -> %d", term, n.election.currentTerm)
+	if s := n.status(); s.Role != raft.Leader || s.Term != term {
+		t.Fatalf("leadership churned: term %d -> %d", term, s.Term)
 	}
 }
 

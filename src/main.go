@@ -67,14 +67,11 @@ func setupNode(cfg *Config, store *kvStore) (*Node, error) {
 	if err := node.restore(cfg.stateFile("raft-%s.wal"), cfg.stateFile("snapshot-%s.json")); err != nil {
 		return nil, fmt.Errorf("could not restore state: %w", err)
 	}
-
-	node.handleRecovery()
 	return node, nil
 }
 
 func run(node *Node, router *mux.Router, cfg *Config) error {
-	go node.runHeartbeatSender()
-	go node.runElectionLoop()
+	go node.runTicker()
 
 	takeSnapshot := func() {
 		if err := saveSnapshot(node, cfg.stateFile("snapshot-%s.json")); err != nil {

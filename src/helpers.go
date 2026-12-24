@@ -3,10 +3,16 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"maps"
+	"math/rand"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"time"
+
+	"gopherKV/raft"
 )
 
 type snapshotState struct {
@@ -31,7 +37,7 @@ func saveSnapshot(node *Node, path string) error {
 	node.mu.RLock()
 	node.store.mu.RLock()
 	state := snapshotState{
-		LastApplied: node.lastApplied,
+		LastApplied: node.raft.Status().Commit,
 		Data:        maps.Clone(node.store.data),
 	}
 	node.store.mu.RUnlock()
@@ -71,30 +77,31 @@ func (n *Node) restore(walPath, snapshotPath string) error {
 	if err != nil {
 		return err
 	}
-	n.wal = wal
-	n.log = state.log
-	n.election.currentTerm = state.term
-	n.election.votedFor = state.votedFor
-
 	raw, err := os.ReadFile(snapshotPath)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	var snap snapshotState
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		return fmt.Errorf("%s: %w", snapshotPath, err)
-	}
-	if snap.LastApplied > int64(len(n.log)) {
-		return fmt.Errorf("%s is ahead of the log (%d > %d)", snapshotPath, snap.LastApplied, len(n.log))
+	if err == nil {
+		var snap snapshotState
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			return fmt.Errorf("%s: %w", snapshotPath, err)
+		}
+		if snap.LastApplied > int64(len(state.Log)) {
+			return fmt.Errorf("%s is ahead of the log (%d > %d)", snapshotPath, snap.LastApplied, len(state.Log))
+		}
+		n.store.mu.Lock()
+		n.store.data = snap.Data
+		n.store.mu.Unlock()
+		state.Commit = snap.LastApplied
 	}
 
-	n.store.mu.Lock()
-	n.store.data = snap.Data
-	n.store.mu.Unlock()
-	n.commitIndex = snap.LastApplied
-	n.lastApplied = snap.LastApplied
+	n.wal = wal
+	n.raft = raft.New(raft.Config{
+		ID:      n.ID,
+		Peers:   slices.Collect(maps.Keys(n.Peers)),
+		Storage: wal,
+		Rand:    rand.New(rand.NewSource(rand.Int63())),
+	}, state, time.Now())
+	log.Printf("Node %s: restored term=%d entries=%d applied=%d", n.ID, state.Term, len(state.Log), state.Commit)
 	return nil
 }
