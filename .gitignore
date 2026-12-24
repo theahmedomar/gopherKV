@@ -2,3 +2,5 @@
 raft-*.wal
 snapshot-*.json
 !src/testdata/*
+viz/web/raft.wasm
+viz/web/wasm_exec.js

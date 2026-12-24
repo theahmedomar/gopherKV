@@ -80,6 +80,7 @@ type Status struct {
 	LeaderID      string
 	VotedFor      string
 	LastHeartbeat time.Time
+	ElectionAt    time.Time // when it stands for election if it hears nothing
 	Commit        int64
 	LastIndex     int64
 }
@@ -143,6 +144,7 @@ func (r *Raft) Status() Status {
 		LeaderID:      r.leaderID,
 		VotedFor:      r.votedFor,
 		LastHeartbeat: r.lastHeartbeat,
+		ElectionAt:    r.lastHeartbeat.Add(r.electionTimeout),
 		Commit:        r.commit,
 		LastIndex:     r.lastIndex(),
 	}

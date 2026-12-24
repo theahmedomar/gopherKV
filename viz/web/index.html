@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Break this database cluster: Raft, live in Go</title>
+<meta name="description" content="Five servers keep one set of data in agreement using Raft, written in Go and running in your browser. Crash the leader or split the network and watch it recover.">
+<script>
+  const theme = localStorage.getItem('theme');
+  if (theme) document.documentElement.dataset.theme = theme;
+</script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Break this database cluster</h1>
+  <nav><a href="https://github.com/theahmedomar/gopherKV">Source on GitHub</a><a href="https://theahmedomar.com">Ahmed Omar</a></nav>
+</header>
+
+<main>
+  <section class="stage" aria-label="Cluster">
+    <p id="status" role="status">Loading the cluster…</p>
+    <svg id="cluster" viewBox="0 0 640 470" aria-label="Five nodes in a ring">
+      <g id="links"></g><g id="tear"></g><g id="messages"></g><g id="nodes"></g>
+      <line id="cut" hidden></line>
+    </svg>
+    <div class="tools">
+      <p id="hint">Click a node to crash or restart it. Drag a line across the cluster to split the network.</p>
+      <button id="split">Split network</button>
+    </div>
+    <ul class="legend">
+      <li><svg viewBox="-9 -9 18 18"><circle class="m-ask" r="6"/></svg>vote request</li>
+      <li><svg viewBox="-9 -9 18 18"><path class="m-yes" d="M-5 0l3.5 4L5-4"/></svg>vote</li>
+      <li><svg viewBox="-9 -9 18 18"><path class="m-no" d="M-4-4L4 4M4-4L-4 4"/></svg>refusal</li>
+      <li><svg viewBox="-9 -9 18 18"><rect class="m-entries" x="-6" y="-6" width="12" height="12" rx="2"/></svg>data</li>
+      <li><svg viewBox="-9 -9 18 18"><circle class="m-heartbeat" r="3"/></svg>heartbeat or reply</li>
+    </ul>
+  </section>
+
+  <aside>
+    <section id="guide" aria-live="polite"></section>
+
+    <form id="write">
+      <h2>Write a value</h2>
+      <div class="fields">
+        <label>Key<input id="key" value="city" maxlength="12" required autocomplete="off"></label>
+        <label>Value<input id="value" value="Cairo" maxlength="14" required autocomplete="off"></label>
+        <button class="primary">Write</button>
+      </div>
+      <label id="target-row" hidden>Two nodes think they lead. Send it to <select id="target"></select></label>
+      <p id="write-note" role="alert"></p>
+    </form>
+
+    <section class="logs">
+      <h2>What each node has saved</h2>
+      <p>Color is the term it was written in. Solid is committed: a majority has it.</p>
+      <div id="logs"></div>
+    </section>
+
+    <section class="feed">
+      <h2>What just happened</h2>
+      <ol id="feed"></ol>
+    </section>
+  </aside>
+
+</main>
+
+<footer class="controls" aria-label="Playback">
+  <button id="play" class="primary">Pause</button>
+  <button id="restart-all">Start over</button>
+  <input id="scrub" type="range" min="0" max="0" step="any" value="0" aria-label="Rewind">
+  <button id="fork" hidden>Continue from here</button>
+  <output id="clock"></output>
+  <label class="speed">Speed<input id="speed" type="range" min="0" max="2" step="1" value="1"><output id="speed-label"></output></label>
+</footer>
+
+<script src="wasm_exec.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>

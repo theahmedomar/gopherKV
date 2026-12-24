@@ -5,6 +5,14 @@
 
 This project is a fault-tolerant, distributed key-value store built in Go. It uses the Raft consensus algorithm to ensure data consistency and high availability across a cluster of nodes. The entire application is designed to be run in a containerized environment using Docker.
 
+![Splitting the network in the visualizer: two nodes lead, conflicting writes are made, and only the majority's write survives](viz/demo.gif)
+
+The visualizer in `viz` runs this Raft code in the browser, compiled to WebAssembly, on a simulated network and clock. Crash nodes, split the network, write data and rewind.
+
+```sh
+viz/build.sh && python3 -m http.server -d viz/web 4400   # then open http://localhost:4400
+```
+
 ## Features
 
   * **Distributed Key-Value Store**: Supports basic `PUT`, `GET`, and `DELETE` operations.
@@ -32,6 +40,7 @@ The system is designed to run as a multi-node cluster (5 nodes by default).
 
   * `raft`: the consensus rules as a plain state machine, with no networking, files, goroutines or clock.
   * `sim`: a simulated cluster built on `raft`.
+  * `viz`: the browser visualizer, built on `sim`.
   * `src`: the server, which adds HTTP, the log file, snapshots and the key-value store.
 
 ## Prerequisites
