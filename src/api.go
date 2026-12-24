@@ -53,6 +53,31 @@ func getHandler(n *Node) http.HandlerFunc {
 	}
 }
 
+// encoding/json stops decoding at 10,000 levels, and the log wraps values in a
+// few more, so a value near that limit could be stored but never read back.
+const maxValueDepth = 100
+
+func nestedDeeperThan(value interface{}, limit int) bool {
+	if limit < 0 {
+		return true
+	}
+	switch v := value.(type) {
+	case []interface{}:
+		for _, child := range v {
+			if nestedDeeperThan(child, limit-1) {
+				return true
+			}
+		}
+	case map[string]interface{}:
+		for _, child := range v {
+			if nestedDeeperThan(child, limit-1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func putHandler(node *Node) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		vars := mux.Vars(r)
@@ -68,6 +93,10 @@ func putHandler(node *Node) http.HandlerFunc {
 			return
 		}
 		value := requestBody.Value
+		if nestedDeeperThan(value, maxValueDepth) {
+			http.Error(w, "Value is nested too deeply", http.StatusBadRequest)
+			return
+		}
 
 		if err := node.appendAndReplicate(opPut, key, value); err != nil {
 			http.Error(w, fmt.Sprintf("Failed to replicate: %v", err), http.StatusInternalServerError)

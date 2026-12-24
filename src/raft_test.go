@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -107,4 +108,20 @@ func TestInvalidRaftMessagesChangeNothing(t *testing.T) {
 			t.Fatal("state changed")
 		}
 	})
+}
+
+func TestDeeplyNestedValueIsRejected(t *testing.T) {
+	n := testNode(t)
+	n.election.currentTerm = 1
+	n.mu.Lock()
+	n.becomeLeader()
+	n.mu.Unlock()
+	before := len(n.log)
+	body := `{"value":` + strings.Repeat("[", 9999) + strings.Repeat("]", 9999) + `}`
+	w := httptest.NewRecorder()
+	createRouter(n).ServeHTTP(w, httptest.NewRequest("PUT", "/put/k", strings.NewReader(body)))
+	if w.Code != 400 || len(n.log) != before {
+		_, _, err := openWAL(n.wal.file.Name())
+		t.Fatalf("status=%d entries=%d, reopening the WAL: %v", w.Code, len(n.log), err)
+	}
 }
