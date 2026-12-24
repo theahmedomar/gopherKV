@@ -29,13 +29,7 @@ func (n *Node) requestVotes() {
 		return
 	}
 
-	var lastLogIndex int64 = -1
-	var lastLogTerm int64 = -1
-	if len(n.log) > 0 {
-		lastLogIndex = n.log[len(n.log)-1].Index
-		lastLogTerm = n.log[len(n.log)-1].Term
-	}
-
+	lastLogIndex, lastLogTerm := n.lastLog()
 	voteRequest := VoteRequest{
 		Term:         n.election.currentTerm,
 		CandidateID:  n.ID,
@@ -46,7 +40,6 @@ func (n *Node) requestVotes() {
 
 	log.Printf("Node %s: Requesting votes for term %d", n.ID, voteRequest.Term)
 
-	// Send vote requests to peers using their addresses
 	for peerID, peerAddr := range n.Peers {
 		go func(nodeID, addr string) {
 			response, err := n.sendVoteRequest(addr, voteRequest)
@@ -91,28 +84,23 @@ func (n *Node) handleVoteResponse(response *VoteResponse) {
 		return
 	}
 
-	// If we receive a response with higher term, step down
 	if response.Term > n.election.currentTerm {
 		log.Printf("Node %s: Received higher term %d, stepping down", n.ID, response.Term)
 		n.stepDown(response.Term)
 		return
 	}
 
-	// Only process if we're still a candidate in the same term
 	if n.election.state != Candidate || response.Term != n.election.currentTerm {
 		return
 	}
 
-	// Record the vote
 	if response.VoteGranted {
 		n.election.votes[response.VoterID] = true
 		log.Printf("Node %s: Received vote from %s (total: %d)",
 			n.ID, response.VoterID, len(n.election.votes))
 	}
 
-	// Check if we have majority
-	totalNodes := len(n.Peers) + 1 // +1 for ourselves
-	majority := totalNodes/2 + 1
+	majority := n.quorum()
 
 	if len(n.election.votes) >= majority {
 		log.Printf("Node %s: Won election with %d votes (needed %d)",

@@ -21,10 +21,11 @@ services:
       - ADDR=0.0.0.0:8080
       - SERVICE_NAME=kvstore
       - PEER_PORT=8080
+      - CLUSTER_SIZE=${CLUSTER_SIZE:-5}
     networks:
       - kvstore-network
     deploy:
-      replicas: 5
+      replicas: ${CLUSTER_SIZE:-5}
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
       interval: 10s

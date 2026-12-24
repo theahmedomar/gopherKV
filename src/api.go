@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -68,7 +69,7 @@ func putHandler(node *Node) http.HandlerFunc {
 		}
 		value := requestBody.Value
 
-		if err := node.appendAndReplicate("PUT", key, value); err != nil {
+		if err := node.appendAndReplicate(opPut, key, value); err != nil {
 			http.Error(w, fmt.Sprintf("Failed to replicate: %v", err), http.StatusInternalServerError)
 			return
 		}
@@ -82,7 +83,7 @@ func deleteHandler(node *Node) http.HandlerFunc {
 		vars := mux.Vars(r)
 		key := vars["key"]
 
-		if err := node.appendAndReplicate("DELETE", key, nil); err != nil {
+		if err := node.appendAndReplicate(opDelete, key, nil); err != nil {
 			http.Error(w, fmt.Sprintf("Failed to replicate: %v", err), http.StatusInternalServerError)
 			return
 		}
@@ -91,57 +92,6 @@ func deleteHandler(node *Node) http.HandlerFunc {
 	}
 }
 
-type HeartbeatResponse struct {
-	Term    int64 `json:"term"`
-	Success bool  `json:"success"`
-}
-
-func (n *Node) heartbeatHandler(w http.ResponseWriter, r *http.Request) {
-	var msg HeartbeatMessage
-	if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-
-	n.mu.Lock()
-
-	if msg.Term > n.election.currentTerm {
-		log.Printf("Node %s: Received heartbeat with higher term (%d > %d). Stepping down.", n.ID, msg.Term, n.election.currentTerm)
-		n.stepDown(msg.Term)
-	}
-
-	// Prepare a response
-	resp := HeartbeatResponse{
-		Term:    n.election.currentTerm,
-		Success: false, // Default to failure
-	}
-
-	// If a leader from an old term contacts us, we reject it.
-	if msg.Term < n.election.currentTerm {
-		// log.Printf("Node %s: Rejected heartbeat from old term %d (current is %d)", n.ID, msg.Term, n.election.currentTerm)
-		// The response will contain our higher term, so the old leader learns it's outdated.
-		n.mu.Unlock()
-		writeJSON(w, http.StatusOK, resp)
-		return
-	} else {
-		// If terms are equal, we accept the heartbeat from the current leader.
-		// log.Printf("Node %s: Heartbeat received from leader %s for term %d.", n.ID, msg.LeaderID, msg.Term)
-		n.election.leaderID = msg.LeaderID
-		n.election.lastHeartbeat = time.Now() // Reset election timer
-		n.election.state = Follower           // Ensure we are a follower
-		resp.Success = true
-		if msg.LeaderCommit > n.commitIndex {
-			n.commitIndex = msg.LeaderCommit
-			if int64(len(n.log)) < n.commitIndex {
-				n.commitIndex = int64(len(n.log))
-			}
-			n.applyCommittedEntries()
-		}
-	}
-	n.mu.Unlock()
-
-	writeJSON(w, http.StatusOK, resp)
-}
 func (n *Node) voteHandler(w http.ResponseWriter, r *http.Request) {
 	var request VoteRequest
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -157,7 +107,6 @@ func (n *Node) voteHandler(w http.ResponseWriter, r *http.Request) {
 		VoterID:     n.ID,
 	}
 
-	// If request term is older, reject
 	if request.Term < n.election.currentTerm {
 		log.Printf("Node %s: Rejecting vote for %s - term too old (%d < %d)",
 			n.ID, request.CandidateID, request.Term, n.election.currentTerm)
@@ -166,7 +115,6 @@ func (n *Node) voteHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// If request term is newer, update our term and step down
 	if request.Term > n.election.currentTerm {
 		log.Printf("Node %s: Stepping down due to higher term vote request (%d > %d)",
 			n.ID, request.Term, n.election.currentTerm)
@@ -174,25 +122,19 @@ func (n *Node) voteHandler(w http.ResponseWriter, r *http.Request) {
 		response.Term = request.Term
 	}
 
-	// Grant vote if:
-	// 1. We haven't voted yet in this term, OR we already voted for this candidate
-	// 2. Candidate's log is at least as up-to-date as ours (we'll implement this later)
-	var lastLogIndex int64 = -1
-	var lastLogTerm int64 = -1
-	if len(n.log) > 0 {
-		lastLogIndex = n.log[len(n.log)-1].Index
-		lastLogTerm = n.log[len(n.log)-1].Term
-	}
+	lastLogIndex, lastLogTerm := n.lastLog()
 
-	// Candidate’s log must be at least as up-to-date as ours
 	upToDate := (request.LastLogTerm > lastLogTerm) ||
 		(request.LastLogTerm == lastLogTerm && request.LastLogIndex >= lastLogIndex)
 
 	canVote := (n.election.votedFor == "" || n.election.votedFor == request.CandidateID) && upToDate
 
 	if canVote {
-		n.election.votedFor = request.CandidateID
-		n.election.lastHeartbeat = time.Now() // Reset election timeout
+		if n.election.votedFor == "" {
+			n.election.votedFor = request.CandidateID
+			n.persist(n.voteRecord())
+		}
+		n.election.lastHeartbeat = time.Now()
 		response.VoteGranted = true
 
 		log.Printf("Node %s: Granted vote to %s for term %d",
@@ -213,7 +155,7 @@ func (n *Node) sendVoteResponse(w http.ResponseWriter, response VoteResponse) {
 
 func (n *Node) statusHandler(w http.ResponseWriter, r *http.Request) {
 	n.mu.RLock()
-	election := n.election
+	election := *n.election
 	n.mu.RUnlock()
 
 	status := NodeStatus{
@@ -229,60 +171,28 @@ func (n *Node) statusHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(status)
 }
 
-func (n *Node) sendAppendEntries(peerID string) bool {
+func (n *Node) sendAppendEntries(peerID string) {
 	n.mu.RLock()
-
-	peerAddr, ok := n.Peers[peerID]
-	if !ok {
+	if n.election.state != Leader {
 		n.mu.RUnlock()
-		log.Printf("Error: could not find address for peer ID %s", peerID)
-		return false
+		return
 	}
-	peerNextIndex := n.nextIndex[peerID]
-	if peerNextIndex == 0 {
-		peerNextIndex = 1
-	}
-
-	var entries []LogEntry
-	prevLogIndex := peerNextIndex - 1
-	var prevLogTerm int64 = 0
-
-	if prevLogIndex > 0 && int(prevLogIndex) <= len(n.log) {
-		prevLogTerm = n.log[prevLogIndex-1].Term
-	}
-
-	// Send entries from nextIndex onwards
-	if int(peerNextIndex) <= len(n.log) {
-		entries = n.log[peerNextIndex-1:]
-	}
-
+	next := n.nextIndex[peerID]
 	request := AppendEntriesRequest{
 		Term:         n.election.currentTerm,
 		LeaderID:     n.ID,
-		PrevLogIndex: prevLogIndex,
-		PrevLogTerm:  prevLogTerm,
-		Entries:      entries,
+		PrevLogIndex: next - 1,
+		Entries:      slices.Clone(n.log[next-1:]),
 		LeaderCommit: n.commitIndex,
+	}
+	if request.PrevLogIndex > 0 {
+		request.PrevLogTerm = n.log[request.PrevLogIndex-1].Term
 	}
 	n.mu.RUnlock()
 
-	// Send request
-	client := &http.Client{Timeout: 2 * time.Second}
-	jsonData, err := json.Marshal(request)
+	response, err := postAppendEntries(n.Peers[peerID], request)
 	if err != nil {
-		return false
-	}
-
-	url := fmt.Sprintf("http://%s/append-entries", peerAddr)
-	resp, err := client.Post(url, "application/json", bytes.NewBuffer(jsonData))
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-
-	var response AppendEntriesResponse
-	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
-		return false
+		return
 	}
 
 	n.mu.Lock()
@@ -291,21 +201,45 @@ func (n *Node) sendAppendEntries(peerID string) bool {
 	if response.Term > n.election.currentTerm {
 		log.Printf("Node %s: Discovered higher term %d from peer. Stepping down.", n.ID, response.Term)
 		n.stepDown(response.Term)
-		return false
+		return
 	}
+	if n.election.state != Leader || n.election.currentTerm != request.Term {
+		return
+	}
+	n.lastContact[peerID] = time.Now()
 
 	if response.Success {
-		// Update nextIndex and matchIndex for this peer using its ID
-		n.nextIndex[peerID] = request.PrevLogIndex + int64(len(request.Entries)) + 1
-		n.matchIndex[peerID] = request.PrevLogIndex + int64(len(request.Entries))
-		return true
-	} else {
-		// Log inconsistency - decrement nextIndex and retry, using the ID
-		if n.nextIndex[peerID] > 1 {
-			n.nextIndex[peerID]--
+		match := request.PrevLogIndex + int64(len(request.Entries))
+		if match > n.matchIndex[peerID] {
+			n.matchIndex[peerID] = match
+			n.advanceCommit()
 		}
-		return false
+		n.nextIndex[peerID] = max(n.nextIndex[peerID], n.matchIndex[peerID]+1)
+	} else if n.nextIndex[peerID] == next {
+		n.nextIndex[peerID] = max(n.matchIndex[peerID]+1, min(next-1, response.LastLogIndex+1))
 	}
+}
+
+func postAppendEntries(addr string, request AppendEntriesRequest) (*AppendEntriesResponse, error) {
+	body, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Post(fmt.Sprintf("http://%s/append-entries", addr), "application/json", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("append entries: %s", resp.Status)
+	}
+	var response AppendEntriesResponse
+	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
+		return nil, err
+	}
+	return &response, nil
 }
 
 func (n *Node) appendEntriesHandler(w http.ResponseWriter, r *http.Request) {
@@ -314,74 +248,62 @@ func (n *Node) appendEntriesHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid append entries format", http.StatusBadRequest)
 		return
 	}
+	n.sendAppendEntriesResponse(w, n.handleAppendEntries(request))
+}
 
+func (n *Node) handleAppendEntries(request AppendEntriesRequest) (response AppendEntriesResponse) {
 	n.mu.Lock()
+	defer n.mu.Unlock()
 
-	response := AppendEntriesResponse{
-		Term:    n.election.currentTerm,
-		Success: false,
-		NodeID:  n.ID,
-	}
+	defer func() {
+		response.NodeID = n.ID
+		response.Term = n.election.currentTerm
+		response.LastLogIndex = int64(len(n.log))
+	}()
 
-	// Reply false if term < currentTerm
 	if request.Term < n.election.currentTerm {
-		n.sendAppendEntriesResponse(w, response)
-		return
+		return response
 	}
-
-	// If RPC request or response contains term T > currentTerm: set currentTerm = T, convert to follower
 	if request.Term > n.election.currentTerm {
-		n.election.currentTerm = request.Term
-		n.election.votedFor = ""
-		n.election.state = Follower
+		n.stepDown(request.Term)
 	}
-
-	// Reset election timeout
-	n.election.lastHeartbeat = time.Now()
+	n.election.state = Follower
 	n.election.leaderID = request.LeaderID
+	n.election.lastHeartbeat = time.Now()
 
-	// Reply false if log doesn't contain an entry at prevLogIndex whose term matches prevLogTerm
-	if request.PrevLogIndex > 0 {
-		if int(request.PrevLogIndex) > len(n.log) ||
-			(request.PrevLogIndex <= int64(len(n.log)) && n.log[request.PrevLogIndex-1].Term != request.PrevLogTerm) {
-			n.sendAppendEntriesResponse(w, response)
-			return
-		}
+	prev := request.PrevLogIndex
+	if prev > int64(len(n.log)) || (prev > 0 && n.log[prev-1].Term != request.PrevLogTerm) {
+		return response
 	}
 
-	// If an existing entry conflicts with a new one (same index but different terms),
-	// delete the existing entry and all that follow it
-	for i, entry := range request.Entries {
-		index := request.PrevLogIndex + int64(i) + 1
-		if int(index) <= len(n.log) {
-			if n.log[index-1].Term != entry.Term {
-				// Conflict found - truncate log
-				n.log = n.log[:index-1]
-				break
-			}
-		}
-	}
+	n.mergeEntries(request.Entries)
 
-	// Append any new entries not already in the log
-	for i, entry := range request.Entries {
-		index := request.PrevLogIndex + int64(i) + 1
-		if int(index) > len(n.log) {
-			n.log = append(n.log, entry)
-		}
-	}
-
-	// If leaderCommit > commitIndex, set commitIndex = min(leaderCommit ,index of last new entry)
-	if request.LeaderCommit > n.commitIndex {
-		n.commitIndex = request.LeaderCommit
-		if int64(len(n.log)) < n.commitIndex {
-			n.commitIndex = int64(len(n.log))
-		}
+	// Only entries this request vouches for may commit.
+	verified := prev + int64(len(request.Entries))
+	if commit := min(request.LeaderCommit, verified); commit > n.commitIndex {
+		n.commitIndex = commit
 		n.applyCommittedEntries()
 	}
 
 	response.Success = true
-	n.mu.Unlock()
-	n.sendAppendEntriesResponse(w, response)
+	return response
+}
+
+// mergeEntries requires n.mu.
+func (n *Node) mergeEntries(entries []LogEntry) {
+	var records []walRecord
+	for i, entry := range entries {
+		if entry.Index <= int64(len(n.log)) {
+			if n.log[entry.Index-1].Term == entry.Term {
+				continue
+			}
+			records = append(records, walRecord{Type: recordTruncate, Index: entry.Index})
+			n.log = n.log[:entry.Index-1]
+		}
+		records = append(records, walRecord{Type: recordEntry, Entry: &entries[i]})
+		n.log = append(n.log, entry)
+	}
+	n.persist(records...)
 }
 
 func (n *Node) sendAppendEntriesResponse(w http.ResponseWriter, response AppendEntriesResponse) {
@@ -392,7 +314,6 @@ func (n *Node) sendAppendEntriesResponse(w http.ResponseWriter, response AppendE
 func createRouter(node *Node) *mux.Router {
 	router := mux.NewRouter()
 
-	// Middleware to check for leadership
 	leaderRequired := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if !node.isLeader() {
@@ -408,7 +329,6 @@ func createRouter(node *Node) *mux.Router {
 
 	router.HandleFunc("/get/{key}", getHandler(node)).Methods("GET")
 	router.HandleFunc("/status", node.statusHandler).Methods("GET")
-	router.HandleFunc("/heartbeat", node.heartbeatHandler).Methods("POST")
 	router.HandleFunc("/vote", node.voteHandler).Methods("POST")
 	router.HandleFunc("/append-entries", node.appendEntriesHandler).Methods("POST")
 	router.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {

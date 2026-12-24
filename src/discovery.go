@@ -47,7 +47,6 @@ func identifySelfAndPeers(localIPs []string, allNodes map[string]string) (string
 
 	for id := range allNodes {
 		if _, isLocal := localIPSet[id]; isLocal {
-			// Found self, now build the peers map
 			peers := make(map[string]string)
 			for peerID, peerAddr := range allNodes {
 				if peerID != id {

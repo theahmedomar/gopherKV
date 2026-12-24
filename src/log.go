@@ -3,7 +3,16 @@ package main
 import (
 	"fmt"
 	"log"
+	"slices"
 	"time"
+)
+
+const commitTimeout = 2 * time.Second
+
+const (
+	opPut    = "PUT"
+	opDelete = "DELETE"
+	opNoop   = "NOOP"
 )
 
 type LogEntry struct {
@@ -25,18 +34,14 @@ type AppendEntriesRequest struct {
 }
 
 type AppendEntriesResponse struct {
-	Term    int64  `json:"term"`
-	Success bool   `json:"success"`
-	NodeID  string `json:"node_id"`
+	Term         int64  `json:"term"`
+	Success      bool   `json:"success"`
+	NodeID       string `json:"node_id"`
+	LastLogIndex int64  `json:"last_log_index"`
 }
 
-func (n *Node) appendAndReplicate(operation, key string, value interface{}) error {
-	n.mu.Lock()
-	if n.election.state != Leader {
-		n.mu.Unlock()
-		return fmt.Errorf("not leader")
-	}
-
+// appendLocal requires n.mu.
+func (n *Node) appendLocal(operation, key string, value interface{}) LogEntry {
 	entry := LogEntry{
 		Index:     int64(len(n.log)) + 1,
 		Term:      n.election.currentTerm,
@@ -45,64 +50,73 @@ func (n *Node) appendAndReplicate(operation, key string, value interface{}) erro
 		Value:     value,
 		Timestamp: time.Now(),
 	}
+	n.persist(walRecord{Type: recordEntry, Entry: &entry})
 	n.log = append(n.log, entry)
 	log.Printf("Node %s: Appended log entry %d: %s %s", n.ID, entry.Index, operation, key)
-	n.mu.Unlock()
-
-	resultChan := make(chan error, 1)
-	go n.replicateToFollowers(entry.Index, resultChan)
-
-	return <-resultChan
+	return entry
 }
 
-// It now takes a channel to report the result.
-func (n *Node) replicateToFollowers(entryIndex int64, resultChan chan error) {
-	totalNodes := len(n.Peers) + 1
-	majority := totalNodes/2 + 1
-
-	var successCount int32 = 1 // Start with 1 for the leader itself
-
-	// Use a channel to gather results from goroutines
-	replicationResults := make(chan bool, len(n.Peers))
+func (n *Node) appendAndReplicate(operation, key string, value interface{}) error {
+	n.mu.Lock()
+	if n.election.state != Leader {
+		n.mu.Unlock()
+		return fmt.Errorf("not leader")
+	}
+	entry := n.appendLocal(operation, key, value)
+	n.mu.Unlock()
 
 	for peerID := range n.Peers {
-		go func(id string) {
-			replicationResults <- n.sendAppendEntries(id)
-		}(peerID)
+		go n.sendAppendEntries(peerID)
 	}
+	return n.waitForCommit(entry)
+}
 
-	// Wait for all responses or until a majority is reached
-	for i := 0; i < len(n.Peers); i++ {
-		if <-replicationResults {
-			successCount++
+func (n *Node) waitForCommit(entry LogEntry) error {
+	timeout := time.NewTimer(commitTimeout)
+	defer timeout.Stop()
+
+	for {
+		n.mu.RLock()
+		committed := n.commitIndex >= entry.Index && n.log[entry.Index-1].Term == entry.Term
+		leading := n.election.state == Leader && n.election.currentTerm == entry.Term
+		changed := n.changed
+		n.mu.RUnlock()
+
+		if committed {
+			return nil
 		}
-		// Check for majority after each result
-		if int(successCount) >= majority {
-			break
+		if !leading {
+			return fmt.Errorf("lost leadership before entry %d committed", entry.Index)
 		}
-		// Check if it's impossible to reach majority
-		if len(n.Peers)-i-1+int(successCount) < majority {
-			break
+
+		select {
+		case <-changed:
+		case <-timeout.C:
+			return fmt.Errorf("entry %d not committed within %v", entry.Index, commitTimeout)
 		}
 	}
+}
 
-	if int(successCount) >= majority {
-		n.mu.Lock()
-		// Only commit if the entryIndex is from the current leader's term.
-		// This is a crucial safety check in Raft.
-		if len(n.log) > 0 && n.log[entryIndex-1].Term == n.election.currentTerm {
-			if entryIndex > n.commitIndex {
-				n.commitIndex = entryIndex
-				n.applyCommittedEntries()
-			}
-			resultChan <- nil // Success
-		} else {
-			// This can happen if the leader has changed since the operation started.
-			resultChan <- fmt.Errorf("leader changed or log is outdated, could not commit index %d", entryIndex)
-		}
-		n.mu.Unlock()
-	} else {
-		resultChan <- fmt.Errorf("failed to replicate to majority: %d/%d", successCount, totalNodes)
+// notify wakes waitForCommit callers. Requires n.mu.
+func (n *Node) notify() {
+	close(n.changed)
+	n.changed = make(chan struct{})
+}
+
+// advanceCommit requires n.mu.
+func (n *Node) advanceCommit() {
+	matched := []int64{int64(len(n.log))}
+	for peerID := range n.Peers {
+		matched = append(matched, n.matchIndex[peerID])
+	}
+	slices.Sort(matched)
+	index := matched[len(matched)-n.quorum()]
+
+	// Entries from earlier terms only commit through one from the current term.
+	if index > n.commitIndex && n.log[index-1].Term == n.election.currentTerm {
+		n.commitIndex = index
+		n.applyCommittedEntries()
+		n.notify()
 	}
 }
 
@@ -113,10 +127,10 @@ func (n *Node) applyCommittedEntries() {
 
 		n.store.mu.Lock()
 		switch entry.Operation {
-		case "PUT":
+		case opPut:
 			n.store.data[entry.Key] = entry.Value
 			log.Printf("Node %s: Applied PUT %s=%v (index %d)", n.ID, entry.Key, entry.Value, entry.Index)
-		case "DELETE":
+		case opDelete:
 			delete(n.store.data, entry.Key)
 			log.Printf("Node %s: Applied DELETE %s (index %d)", n.ID, entry.Key, entry.Index)
 		}

@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -20,28 +22,28 @@ type Config struct {
 	AdvertiseAddr string
 	ServiceName   string
 	Hostname      string
+	ClusterSize   int
 }
 
-// Main orchestrates the application startup and shutdown.
+func (c *Config) stateFile(format string) string {
+	return filepath.Join(c.SnapshotPath, fmt.Sprintf(format, c.Hostname))
+}
+
 func main() {
-	// 1. Initialize configuration
 	cfg, err := initConfig()
 	if err != nil {
 		log.Fatalf("Configuration error: %v", err)
 	}
 
-	// 2. Set up the distributed node
 	store := &kvStore{data: make(map[string]interface{})}
 	node, err := setupNode(cfg, store)
 	if err != nil {
 		log.Fatalf("Failed to set up node: %v", err)
 	}
 
-	// 3. Create the HTTP router
 	router := createRouter(node)
 
-	// 4. Run the server and handle graceful shutdown
-	if err := run(node, store, router, cfg); err != nil {
+	if err := run(node, router, cfg); err != nil {
 		log.Fatalf("Server error: %v", err)
 	}
 
@@ -70,7 +72,20 @@ func initConfig() (*Config, error) {
 		return nil, errors.New("SERVICE_NAME environment variable not set")
 	}
 
+	cfg.ClusterSize, err = parseClusterSize(getEnv("CLUSTER_SIZE", "5"))
+	if err != nil {
+		return nil, err
+	}
+
 	return cfg, nil
+}
+
+func parseClusterSize(value string) (int, error) {
+	size, err := strconv.Atoi(value)
+	if err != nil || size < 3 {
+		return 0, fmt.Errorf("CLUSTER_SIZE must be an integer of at least 3, got %q", value)
+	}
+	return size, nil
 }
 
 func setupNode(cfg *Config, store *kvStore) (*Node, error) {
@@ -82,11 +97,11 @@ func setupNode(cfg *Config, store *kvStore) (*Node, error) {
 	var err error
 	for {
 		allNodes, err = discoverNodes(cfg.ServiceName)
-		if err == nil && len(allNodes) == 5 {
-			log.Printf("Successfully discovered all 5 nodes: %v", allNodes)
+		if err == nil && len(allNodes) == cfg.ClusterSize {
+			log.Printf("Successfully discovered all %d nodes: %v", cfg.ClusterSize, allNodes)
 			break
 		}
-		log.Printf("Failed to discover all nodes (found %d, need 5). Retrying... Error: %v", len(allNodes), err)
+		log.Printf("Failed to discover all nodes (found %d, need %d). Retrying... Error: %v", len(allNodes), cfg.ClusterSize, err)
 		time.Sleep(5 * time.Second)
 	}
 
@@ -103,22 +118,27 @@ func setupNode(cfg *Config, store *kvStore) (*Node, error) {
 	log.Printf("Discovered peers: %v", peers)
 
 	node := newNode(nodeID, cfg.AdvertiseAddr, peers, store)
-	savePath := fmt.Sprintf("%s/snapshot-%s.gob", cfg.SnapshotPath, cfg.Hostname)
-	loadSnapshot(store, node, savePath)
+	if err := node.restore(cfg.stateFile("raft-%s.wal"), cfg.stateFile("snapshot-%s.json")); err != nil {
+		return nil, fmt.Errorf("could not restore state: %w", err)
+	}
 
 	node.handleRecovery()
 	return node, nil
 }
 
-func run(node *Node, store *kvStore, router *mux.Router, cfg *Config) error {
+func run(node *Node, router *mux.Router, cfg *Config) error {
 	go node.runHeartbeatSender()
 	go node.runElectionLoop()
 
-	savePath := fmt.Sprintf("%s/snapshot-%s.gob", cfg.SnapshotPath, cfg.Hostname)
+	takeSnapshot := func() {
+		if err := saveSnapshot(node, cfg.stateFile("snapshot-%s.json")); err != nil {
+			log.Printf("Failed to save snapshot: %v", err)
+		}
+	}
 	ticker := time.NewTicker(1 * time.Minute)
 	go func() {
 		for range ticker.C {
-			snapshot(store, node, savePath)
+			takeSnapshot()
 		}
 	}()
 	defer ticker.Stop()
@@ -131,23 +151,21 @@ func run(node *Node, store *kvStore, router *mux.Router, cfg *Config) error {
 		IdleTimeout:  60 * time.Second,
 	}
 
-	// Channel to listen for OS signals
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 
-	// Goroutine for graceful shutdown
 	serverErrors := make(chan error, 1)
 	go func() {
 		<-quit
-		log.Println("Shutting down... saving final snapshot")
-		snapshot(store, node, savePath)
+		log.Println("Shutting down...")
+		close(node.stopChan)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		if err := srv.Shutdown(ctx); err != nil {
-			log.Printf("Server forced to shutdown: %v", err)
-		}
+		err := srv.Shutdown(ctx)
+		takeSnapshot()
+		serverErrors <- err
 	}()
 
 	log.Println("Server started on", node.ID)

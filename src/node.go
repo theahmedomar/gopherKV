@@ -29,6 +29,11 @@ type Node struct {
 	lastApplied int64
 	nextIndex   map[string]int64
 	matchIndex  map[string]int64
+	wal         *wal
+
+	lastContact  map[string]time.Time
+	heartbeating map[string]bool
+	changed      chan struct{}
 
 	mu sync.RWMutex
 
@@ -53,14 +58,29 @@ func newNode(id, addr string, peers map[string]string, store *kvStore) *Node {
 	return &Node{
 		ID:            id,
 		SelfAddr:      addr,
-		Peers:         peers, // Use addresses as keys
+		Peers:         peers,
 		election:      newElectionState(),
 		store:         store,
 		heartbeatChan: make(chan bool, 1),
 		stopChan:      make(chan bool, 1),
 		nextIndex:     make(map[string]int64),
 		matchIndex:    make(map[string]int64),
+		lastContact:   make(map[string]time.Time),
+		heartbeating:  make(map[string]bool),
+		changed:       make(chan struct{}),
 	}
+}
+
+func (n *Node) quorum() int {
+	return (len(n.Peers)+1)/2 + 1
+}
+
+func (n *Node) lastLog() (index, term int64) {
+	if len(n.log) == 0 {
+		return 0, 0
+	}
+	last := n.log[len(n.log)-1]
+	return last.Index, last.Term
 }
 
 func (n *Node) isLeader() bool {
@@ -77,7 +97,6 @@ func (n *Node) forwardToCurrentLeader(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Forward the request to the leader
 	client := &http.Client{Timeout: 5 * time.Second}
 
 	targetURL := fmt.Sprintf("http://%s%s", leaderAddr, r.URL.Path)
@@ -85,21 +104,18 @@ func (n *Node) forwardToCurrentLeader(w http.ResponseWriter, r *http.Request) {
 		targetURL += "?" + r.URL.RawQuery
 	}
 
-	// Create new request
 	proxyReq, err := http.NewRequest(r.Method, targetURL, r.Body)
 	if err != nil {
 		http.Error(w, "Failed to create proxy request", http.StatusInternalServerError)
 		return
 	}
 
-	// Copy headers
 	for key, values := range r.Header {
 		for _, value := range values {
 			proxyReq.Header.Add(key, value)
 		}
 	}
 
-	// Send request to leader
 	resp, err := client.Do(proxyReq)
 	if err != nil {
 		http.Error(w, "Failed to contact leader", http.StatusBadGateway)
@@ -107,7 +123,6 @@ func (n *Node) forwardToCurrentLeader(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	// Copy response back
 	for key, values := range resp.Header {
 		for _, value := range values {
 			w.Header().Add(key, value)
@@ -115,7 +130,6 @@ func (n *Node) forwardToCurrentLeader(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 
-	// Copy response body
 	if _, err := io.Copy(w, resp.Body); err != nil {
 		log.Printf("Error copying response body: %v", err)
 	}
@@ -155,19 +169,22 @@ func (n *Node) handleRecovery() {
 	n.election.leaderID = ""
 	n.election.lastHeartbeat = time.Now()
 
-	//n.election.resetElectionTimeout()
-
 	log.Printf("Node %s recovered: term=%d, state=%s", n.ID, n.election.currentTerm, n.election.state)
 }
 
+// stepDown requires n.mu.
 func (n *Node) stepDown(newTerm int64) {
 	log.Printf("Node %s: Stepping down for term %d", n.ID, newTerm)
-	n.election.currentTerm = newTerm
+	if newTerm > n.election.currentTerm {
+		n.election.currentTerm = newTerm
+		n.election.votedFor = ""
+		n.persist(n.voteRecord())
+	}
 	n.election.state = Follower
-	n.election.votedFor = ""
 	n.election.leaderID = ""
 	n.election.votes = make(map[string]bool)
 	n.election.lastHeartbeat = time.Now()
+	n.notify()
 }
 
 func (n *Node) becomeLeader() {
@@ -178,13 +195,14 @@ func (n *Node) becomeLeader() {
 
 	n.nextIndex = make(map[string]int64)
 	n.matchIndex = make(map[string]int64)
-	lastLogIndex := int64(0)
-	if len(n.log) > 0 {
-		lastLogIndex = n.log[len(n.log)-1].Index
-	}
+	lastLogIndex, _ := n.lastLog()
 
 	for peerID := range n.Peers {
 		n.nextIndex[peerID] = lastLogIndex + 1
 		n.matchIndex[peerID] = 0
+		n.lastContact[peerID] = time.Now()
 	}
+
+	// Committing an entry from this term also commits everything before it.
+	n.appendLocal(opNoop, "", nil)
 }

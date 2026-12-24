@@ -76,6 +76,7 @@ func (n *Node) startElection() {
 	n.election.votedFor = n.ID
 	n.election.votes = make(map[string]bool)
 	n.election.votes[n.ID] = true
+	n.persist(n.voteRecord())
 
 	log.Printf("Node %s: Started election for term %d", n.ID, n.election.currentTerm)
 

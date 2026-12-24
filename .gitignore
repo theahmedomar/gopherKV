@@ -1,1 +1,3 @@
 *.gob
+raft-*.wal
+snapshot-*.json
